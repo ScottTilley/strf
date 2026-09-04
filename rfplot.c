@@ -5,6 +5,9 @@
 #include <ctype.h>
 #include <cpgplot.h>
 #include <getopt.h>
+
+#include "sgdp4h.h"
+#include "satutl.h"
 #include "rftime.h"
 #include "rfio.h"
 #include "rftrace.h"
@@ -26,18 +29,49 @@ void dec2sex(double x,char *s,int f,int len);
 void time_axis(double *mjd,int n,float xmin,float xmax,float ymin,float ymax);
 void bin_axis(int isub,int msub,float xmin,float xmax,float ymin,float ymax);
 void usage(void);
-void plot_traces(struct trace *t,int nsat,float fcen,float xmin,float xmax, int show_names);
+
+void format_catalog_id(int satno,int numeric_ids,char *out,size_t out_size);
+
+void plot_traces(struct trace *t,int nsat,float fcen,float xmin,float xmax,
+                 int show_names,int numeric_ids);
+
 struct trace fit_trace(struct spectrogram s,struct select sel,int site_id,int graves);
 struct trace fit_gaussian_trace(struct spectrogram s,struct select sel,int site_id,int graves);
 void convolve(float *y,int n,float *w,int m,float *z);
 float gauss(float x,float w);
 void quadfit(float x[],float y[],int n,float a[]);
-struct trace locate_trace(struct spectrogram s,struct trace t,int site_id,float sigmamin,float wmin,float wmax,int graves);
+
+struct trace locate_trace(struct spectrogram s,struct trace t,int site_id,
+                          float sigmamin,float wmin,float wmax,int graves,
+                          int numeric_ids);
+
 void filter(struct spectrogram s,int site_id,float sigma,int graves);
-void peakfind(struct spectrogram s,int site_id,int i0,int i1,int j0,int j1);
-void versafit(int m,int n,double *a,double *da,double (*func)(double *),double dchisq,double tol,char *opt);
+
+void peakfind(struct spectrogram s,int site_id,
+              int i0,int i1,int j0,int j1);
+
+void versafit(int m,int n,double *a,double *da,
+              double (*func)(double *),
+              double dchisq,double tol,char *opt);
+
 double chisq_gaussian(double a[]);
-float fit_gaussian_point(struct spectrogram s,float x,float y,struct select sel,int site_id,int graves);
+
+float fit_gaussian_point(struct spectrogram s,float x,float y,
+                         struct select sel,int site_id,int graves);
+
+// Format a catalog identifier for user-facing output.
+// Alpha-5 is the default; numeric mode is available with -N.
+void format_catalog_id(int satno,int numeric_ids,char *out,size_t out_size)
+{
+  char alpha5[6];
+
+  if (numeric_ids) {
+    snprintf(out,out_size,"%05d",satno);
+  } else {
+    number_to_alpha5(satno,alpha5);
+    snprintf(out,out_size,"%s",alpha5);
+  }
+}
 
 int main(int argc,char *argv[])
 {
@@ -66,6 +100,7 @@ int main(int argc,char *argv[])
   char c;
   char path[128],xlabel[128],ylabel[64],filename[32],tlefile[128],freqlist[128];
   char nfd[32];
+  char satstr[16];
   int sec,lsec,ssec;
   char stime[16];
   double fmin,fmax,fcen,f;
@@ -82,8 +117,11 @@ int main(int argc,char *argv[])
   double foff=0.0,mjdgrid=0.0;
   int jj0,jj1;
   int show_names = 0;
+  int numeric_ids = 0;
   char * start_time = NULL;
   char * end_time = NULL;
+  char satid[6];
+
 
   // Get site
   env=getenv("ST_COSPAR");
@@ -95,42 +133,42 @@ int main(int argc,char *argv[])
   env=getenv("ST_TLEDIR");
   if(env==NULL||strlen(env)==0)
     env=".";
-  sprintf(tlefile,"%s/bulk.tle",env);  
+  sprintf(tlefile,"%s/bulk.tle",env);
   env=getenv("ST_DATADIR");
   if(env==NULL||strlen(env)==0)
     env=".";
-  sprintf(freqlist,"%s/data/frequencies.txt",env);  
+  sprintf(freqlist,"%s/data/frequencies.txt",env);
 
   // Set selection
   sel.n=0;
   sel.w=100.0;
   sel.sigma=5.0;
-  
+
   // Read arguments
   if (argc>1) {
-    while ((arg=getopt(argc,argv,"p:f:w:s:l:b:z:hc:C:gm:o:S:W:F:nT:E:"))!=-1) {
+    while ((arg=getopt(argc,argv,"p:f:w:s:l:b:z:hc:C:gm:o:S:W:F:nNT:E:"))!=-1) {
       switch (arg) {
-	
+
       case 'p':
 	strcpy(path,optarg);
 	break;
-	
+
       case 's':
 	isub=atoi(optarg);
 	break;
-	
+
       case 'l':
 	nsub=atoi(optarg);
 	break;
-	
+
       case 'b':
 	nbin=atoi(optarg);
 	break;
-	
+
       case 'f':
 	f0=(double) atof(optarg);
 	break;
-	
+
       case 'w':
 	df0=(double) atof(optarg);
 	break;
@@ -138,7 +176,7 @@ int main(int argc,char *argv[])
       case 'F':
 	strcpy(freqlist,optarg);
 	break;
-	
+
       case 'W':
 	sel.w=atof(optarg);
 	break;
@@ -146,7 +184,7 @@ int main(int argc,char *argv[])
       case 'S':
 	sel.sigma=atof(optarg);
 	break;
-	
+
       case 'z':
 	zmax=atof(optarg);
 	maxflag=1;
@@ -173,13 +211,17 @@ int main(int argc,char *argv[])
       case 'c':
 	strcpy(tlefile,optarg);
 	break;
-	
+
       case 'C':
 	site_id=atoi(optarg);
 	break;
 
       case 'n':
         show_names = 1;
+        break;
+
+      case 'N':
+        numeric_ids=1;
         break;
 
         case 'T':
@@ -212,13 +254,13 @@ int main(int argc,char *argv[])
 
   // Read data
   s=read_spectrogram(path,isub,nsub,f0,df0,nbin,foff);
-  
+
   printf("Read spectrogram\n%d channels, %d subints\nFrequency: %g MHz\nBandwidth: %g MHz\n",s.nchan,s.nsub,s.freq*1e-6,s.samp_rate*1e-6);
 
   // Exit on empty data
   if (s.nsub==0)
     return 0;
-  
+
   // Compute traces
   t=compute_trace(tlefile,s.mjd,s.nsub,site_id,s.freq*1e-6,s.samp_rate*1e-6,&nsat,graves,freqlist);
   printf("Traces for %d objects for location %d\n",nsat,site_id);
@@ -244,10 +286,10 @@ int main(int argc,char *argv[])
   height=1500;
   if (s.nchan<height)
     height=s.nchan;
-  
+
   // Set trace
   tf.n=0;
-  
+
   // Forever loop
   for (;;) {
     if (redraw==1) {
@@ -270,7 +312,7 @@ int main(int argc,char *argv[])
       */
       cpgsvp(0.1,0.95,0.1,0.95);
       cpgswin(xmin,xmax,ymin,ymax);
-      
+
       if (cmap==3) {
 	cpggray(s.z,s.nsub,s.nchan,1,s.nsub,1,s.nchan,zmax,zmin,tr);
       } else {
@@ -287,11 +329,11 @@ int main(int argc,char *argv[])
       //cpgbox("CTSM1",0.,0,"CTSM1",0.,0);
       if (binaxis==0) {
 	cpgbox("CTSM1",0.,0,"CTSM1",0.,0);
-      } else { 
+      } else {
 	cpgbox("C",0.,0,"CTSM1",0.,0);
 	bin_axis(s.isub,s.msub,xmin,xmax,ymin,ymax);
       }
-      
+
       // Time axis
       cpgbox("B",0.,0,"",0.,0);
       time_axis(s.mjd,s.nsub,xmin,xmax,ymin,ymax);
@@ -301,12 +343,12 @@ int main(int argc,char *argv[])
       fmax=s.freq-0.5*s.samp_rate+ymax*s.samp_rate/(float) s.nchan;
       fmin*=1e-6;
       fmax*=1e-6;
-      
+
       // Human readable frequency axis
       fcen=0.5*(fmax+fmin);
       cpgswin(xmin,xmax,fmin-fcen,fmax-fcen);
       if (foverlay==1)
-	plot_traces(t,nsat,fcen,xmin,xmax, show_names);
+	plot_traces(t,nsat,fcen,xmin,xmax,show_names,numeric_ids);
 
       fcen=floor(1000*fcen)/1000.0;
       sprintf(ylabel,"Frequency - %.3f MHz",fcen);
@@ -328,7 +370,7 @@ int main(int argc,char *argv[])
       if (sel.n>0) {
 	cpgsci(7);
 	// Plot points
-	for (i=0;i<sel.n;i++) 
+	for (i=0;i<sel.n;i++)
 	  cpgpt1(sel.x[i],sel.y[i],4);
 	// Plot upper bound
 	for (i=0;i<sel.n;i++) {
@@ -412,6 +454,7 @@ int main(int argc,char *argv[])
       printf("p/right  Toggle overlays\n");
       printf("a        Toggle subint/bin file horizontal axis\n");
       printf("n        Toggle display of satellite names in overlay\n");
+      printf("N        Use numeric catalog IDs instead of Alpha-5\n");
       printf("+        Zoom\n");
       printf("-/x      Unzoom\n");
       printf("R        Recompute traces\n");
@@ -422,11 +465,11 @@ int main(int argc,char *argv[])
       printf(".        Pan right through view\n");
       printf(",        Pan left through view\n");
       printf("1-9      Zoom level\n");
-      
+
       continue;
     }
-    
-    
+
+
     // Quit
     if (c=='q')
       break;
@@ -439,7 +482,7 @@ int main(int argc,char *argv[])
 	binaxis=0;
       redraw=1;
     }
-    
+
     // Toggle grid
     if (c=='k') {
       if (grid==0)
@@ -450,16 +493,22 @@ int main(int argc,char *argv[])
       redraw=1;
     }
 
-    // Track
-    if (c=='t') {
-      for (i=0;i<nsat;i++) {
-	printf("Locating trace for object %05d\n",t[i].satno);
-	if (graves==0)
-	  locate_trace(s,t[i],site_id,sel.sigma,sel.w,sel.w,graves);
-	else
-	  locate_trace(s,t[i],site_id,sel.sigma,10.0,sel.w,graves);
-      }
-    }
+
+   // Locate traces
+   if (c=='t') {
+     for (i=0;i<nsat;i++) {
+       format_catalog_id(t[i].satno,numeric_ids,satstr,sizeof(satstr));
+       printf("Locating trace for object %s\n",satstr);
+
+       if (graves==0)
+         locate_trace(s,t[i],site_id,sel.sigma,sel.w,sel.w,graves,
+                   numeric_ids);
+       else
+         locate_trace(s,t[i],site_id,sel.sigma,10.0,sel.w,graves,
+                   numeric_ids);
+     }
+   }
+
 
     // Select start
     if (c=='s') {
@@ -527,12 +576,16 @@ int main(int argc,char *argv[])
       printf("New sigma: %g\n",sel.sigma);
       continue;
     }
-    
+
     // Identify
     if (c=='I') {
-      printf("Provide satno: ");
-      status=scanf("%d",&satno);
-      identify_trace(tlefile,tf,satno,freqlist);
+      printf("Provide catalog ID: ");
+      status=scanf("%5s",satid);
+
+      if (status==1) {
+        satno=alpha5_to_number(satid);
+        identify_trace(tlefile,tf,satno,freqlist);
+      }
       redraw=1;
       continue;
     }
@@ -566,7 +619,7 @@ int main(int argc,char *argv[])
       redraw=1;
       continue;
     }
-    
+
     // Locate
     if (c=='l') {
       i0=(int) x;
@@ -582,7 +635,7 @@ int main(int argc,char *argv[])
 	  j0=0;
 	if (j1>=s.nchan)
 	  j1=s.nchan-1;
-	
+
 	zzmax=0.0;
 	jmax=0;
 	for (j=j0;j<j1;j++) {
@@ -607,7 +660,7 @@ int main(int argc,char *argv[])
 	  j0=0;
 	if (j1>=s.nchan)
 	  j1=s.nchan-1;
-	
+
 	zzmax=0.0;
 	jmax=0;
 	for (j=j0;j<j1;j++) {
@@ -635,7 +688,7 @@ int main(int argc,char *argv[])
       if (s.mjd[i]>1.0) {
 	if (graves==0)
 	  fprintf(file,"%lf %lf %f %d\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
-	else 
+	else
 	  fprintf(file,"%lf %lf %f %d 9999\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
 	printf("%lf %lf %f %d\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
       }
@@ -654,14 +707,14 @@ int main(int argc,char *argv[])
       if (s.mjd[i]>1.0) {
 	if (graves==0)
 	  fprintf(file,"%lf %lf %f %d\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
-	else 
+	else
 	  fprintf(file,"%lf %lf %f %d 9999\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
 	printf("%lf %lf %f %d\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
       }
       fclose(file);
     }
-    
-    
+
+
     // Mark
     if (c=='m') {
       if (inside_window==0) {
@@ -876,7 +929,7 @@ int main(int argc,char *argv[])
       redraw=1;
       continue;
     }
-    
+
     // Execute zoom, or box delete
     if (c=='A') {
       if (click==0) {
@@ -951,7 +1004,7 @@ void dec2sex(double x,char *s,int f,int len)
   if (len==4) sprintf(s,"%c%02i%c%02i%c%04.1f%c",sign,(int) deg,form[f][0],(int) min,form[f][1],sec,form[f][2]);
   if (len==2) sprintf(s,"%c%02i%c%02i%c%02i%c",sign,(int) deg,form[f][0],(int) min,form[f][1],(int) floor(sec),form[f][2]);
   if (len==1) sprintf(s,"%02i%c%02i%c%02i",(int) deg,form[f][0],(int) min,form[f][1],(int) floor(sec));
-  if (len==0) sprintf(s,"%02i%c%02i",(int) deg,form[f][0],(int) min,form[f][1]);  
+  if (len==0) sprintf(s,"%02i%c%02i",(int) deg,form[f][0],(int) min,form[f][1]);
 
   return;
 }
@@ -1009,7 +1062,7 @@ void time_axis(double *mjd,int n,float xmin,float xmax,float ymin,float ymax)
     lsec=20;
     ssec=5;
   }
-  
+
   // Extrema
   tmin=86400.0*(mjdmin-floor(mjdmin));
   tmax=tmin+dt;
@@ -1075,55 +1128,53 @@ void usage(void)
 }
 
 
-void plot_traces(struct trace *t,int nsat,float fcen,float xmin,float xmax, int show_names)
+void plot_traces(struct trace *t,int nsat,float fcen,float xmin,float xmax,
+                 int show_names,int numeric_ids)
 {
   int i,j,flag,textflag;
-  char text[34]; // 34: 6 digits + " - " + max 24 name + "\0"
+  char satstr[16];
+  char text[64];
 
   // Loop over objects
   for (i=0;i<nsat;i++) {
-    // Select color
+    // Set colour
     if (t[i].classfd==1)
-      cpgsci(8);
+      cpgsci(2);
     else
       cpgsci(3);
 
-    if (show_names && (t[i].satname[0] != '\0')) {
-      sprintf(text,"%d - %s", t[i].satno, t[i].satname);
-    } else {
-      sprintf(text,"%d", t[i].satno);
-    }
+    format_catalog_id(t[i].satno,numeric_ids,satstr,sizeof(satstr));
 
-    // Plot label at start of trace
-    if (t[i].za[0]<=90.0)
-	cpgtext(0.0,(float) t[i].freq[0]-fcen,text);
+    // Set label
+    if (show_names==0)
+      snprintf(text,sizeof(text),"%s",satstr);
+    else
+      snprintf(text,sizeof(text),"%s - %.48s",satstr,t[i].satname);
 
-    // Loop over trace
+    // Preserve the original trace-drawing behaviour.
     for (j=0,flag=0,textflag=0;j<t[i].n;j++) {
-      if ((float) j < xmin)
-	continue;
-      if ((float) j > xmax)
-	continue;
-      
-      // Plot label for rising sources
-      if (j>0 && t[i].za[j-1]>90.0 && t[i].za[j]<=90.0)
-	cpgtext((float) j,(float) t[i].freq[j]-fcen,text);
+      if ((float) j<xmin || (float) j>xmax)
+        continue;
 
-      // Plot line
+      // Plot label when the object rises above the horizon.
+      if (j>0 && t[i].za[j-1]>90.0 && t[i].za[j]<=90.0)
+        cpgtext((float) j,(float) t[i].freq[j]-fcen,text);
+
+      // Plot trace
       if (flag==0) {
-	cpgmove((float) j,t[i].freq[j]-fcen);
-	flag=1;
+        cpgmove((float) j,t[i].freq[j]-fcen);
+        flag=1;
       } else {
-	cpgdraw((float) j,t[i].freq[j]-fcen);
+        cpgdraw((float) j,t[i].freq[j]-fcen);
       }
 
-      // Below horizon
       if (t[i].za[j]>90.0)
-	flag=0;
+        flag=0;
       else
-	flag=1;
-    }	  
+        flag=1;
+    }
   }
+
   cpgsci(1);
 
   return;
@@ -1180,7 +1231,7 @@ struct trace fit_trace(struct spectrogram s,struct select sel,int site_id,int gr
 	}
       }
 
-      // Remove 
+      // Remove
       s1-=zm;
       s2-=zm*zm;
       sn--;
@@ -1234,7 +1285,7 @@ struct trace fit_gaussian_trace(struct spectrogram s,struct select sel,int site_
   gd.x=(double *) malloc(sizeof(double) * gd.n);
   gd.y=(double *) malloc(sizeof(double) * gd.n);
   gd.ym=(double *) malloc(sizeof(double) * gd.n);
-  
+
   // Open file
   file=fopen("out.dat","w");
 
@@ -1271,14 +1322,14 @@ struct trace fit_gaussian_trace(struct spectrogram s,struct select sel,int site_
 
       // Run fit
       versafit(gd.n,4,a,da,chisq_gaussian,0.0,1e-3,"n");
-      
+
       // Find maximum and significance
       for (j=0,s1=0.0;j<gd.n;j++) {
 	s1+=pow(gd.y[i]-gd.ym[i],2);
       }
       zs=sqrt(s1/(float) gd.n);
       sigma=a[2]/zs;
-      
+
       // Store
       if (sigma>sel.sigma && s.mjd[i]>1.0) {
 	f=s.freq-0.5*s.samp_rate+(double) a[0]*s.samp_rate/(double) s.nchan;
@@ -1300,7 +1351,7 @@ struct trace fit_gaussian_trace(struct spectrogram s,struct select sel,int site_
 
   // Close file
   fclose(file);
-  
+
   return t;
 }
 
@@ -1360,7 +1411,9 @@ void quadfit(float x[],float y[],int n,float a[])
 }
 
 // Fit trace
-struct trace locate_trace(struct spectrogram s,struct trace t,int site_id,float sigmamin,float wmin,float wmax,int graves)
+struct trace locate_trace(struct spectrogram s,struct trace t,int site_id,
+                          float sigmamin,float wmin,float wmax,int graves,
+                          int numeric_ids)
 {
   int i,j,k,l,sn;
   int i0,i1,j0,j1,jmax;
@@ -1368,8 +1421,9 @@ struct trace locate_trace(struct spectrogram s,struct trace t,int site_id,float 
   float x,y,s1,s2,z,za,zs,zm,sigma;
   FILE *file;
   char filename[64];
+  char satstr[16];
   int file_open=0;
-  
+
 
   fmin=(s.freq-0.5*s.samp_rate)*1e-6;
 
@@ -1378,7 +1432,7 @@ struct trace locate_trace(struct spectrogram s,struct trace t,int site_id,float 
     // Skip when satellite is below the horizon
     if (t.za[i]>90.0)
       continue;
-    
+
     // Compute position
     y=(t.freq[i]-fmin)*s.nchan/(s.samp_rate*1e-6);
     j0=(int) floor(y-wmax);
@@ -1389,7 +1443,7 @@ struct trace locate_trace(struct spectrogram s,struct trace t,int site_id,float 
       j0=0;
     if (j1>=s.nchan)
       j1=s.nchan;
-    
+
     // Find maximum and significance
     zm=0.0;
     jmax=0;
@@ -1415,7 +1469,8 @@ struct trace locate_trace(struct spectrogram s,struct trace t,int site_id,float 
       // Open file
       if (file_open==0) {
 	// Open file
-	sprintf(filename,"track_%05d_%08.3f.dat",t.satno,t.freq0);
+	format_catalog_id(t.satno,numeric_ids,satstr,sizeof(satstr));
+        snprintf(filename,sizeof(filename),"track_%s_%.3f.dat",satstr,t.freq0);
 	file=fopen(filename,"a");
 	file_open=1;
       }
@@ -1469,7 +1524,7 @@ void filter(struct spectrogram s,int site_id,float sigma,int graves)
 	}
       }
       avg=s1/s2;
-      
+
       // Find standard deviation
       for (j=0,s1=s2=0.0;j<s.nchan;j++) {
 	if (mask[j]==1) {
@@ -1490,11 +1545,11 @@ void filter(struct spectrogram s,int site_id,float sigma,int graves)
     }
     // Reset mask
     for (j=0;j<s.nchan;j++) {
-      if (s.z[i+s.nsub*j]-avg>sigma*std) 
+      if (s.z[i+s.nsub*j]-avg>sigma*std)
 	mask[j]=1;
       else
 	mask[j]=0;
-    }    
+    }
 
     // Find maximum when points are adjacent
     for (j=0;j<s.nchan-1;j++) {
@@ -1544,13 +1599,13 @@ void peakfind(struct spectrogram s,int site_id,int i0,int i1,int j0,int j1)
   // Allocate
   y=(float *) malloc(sizeof(float)*n);
   sy=(float *) malloc(sizeof(float)*n);
-  a=(float *) malloc(sizeof(float)*n); 
-  b=(float *) malloc(sizeof(float)*n); 
+  a=(float *) malloc(sizeof(float)*n);
+  b=(float *) malloc(sizeof(float)*n);
   c=(float *) malloc(sizeof(float)*n);
 
   // Make gaussian smoothing filter
   w=(float *) malloc(sizeof(float)*m);
-  for (i=0;i<m;i++) 
+  for (i=0;i<m;i++)
     w[i]=gauss((float) (i-m/2),dw);
 
   // Open file
@@ -1567,7 +1622,7 @@ void peakfind(struct spectrogram s,int site_id,int i0,int i1,int j0,int j1)
 
     // Convolve
     convolve(y,n,w,m,sy);
-    
+
     // Fit parabolas
     dx[0]=-1.0;
     dx[1]=0.0;
@@ -1621,7 +1676,7 @@ double chisq_gaussian(double a[])
     // Sum to chi-squared
     chisq+=pow(gd.y[i]-gd.ym[i],2);
   }
-    
+
   return chisq;
 }
 
@@ -1638,7 +1693,7 @@ float fit_gaussian_point(struct spectrogram s,float x,float y,struct select sel,
   gd.x=(double *) malloc(sizeof(double) * gd.n);
   gd.y=(double *) malloc(sizeof(double) * gd.n);
   gd.ym=(double *) malloc(sizeof(double) * gd.n);
-  
+
   // Set point
   i=(int) floor(x);
   j0=(int) floor(y-sel.w);
@@ -1649,7 +1704,7 @@ float fit_gaussian_point(struct spectrogram s,float x,float y,struct select sel,
     j0=0;
   if (j1>=s.nchan)
     j1=s.nchan;
-  
+
   // Loop over points
   for (j=j0,l=0;j<j1;j++,l++) {
     gd.x[l] = (double) j;
@@ -1669,7 +1724,7 @@ float fit_gaussian_point(struct spectrogram s,float x,float y,struct select sel,
 
   // Run fit
   versafit(gd.n,4,a,da,chisq_gaussian,0.0,1e-3,"n");
-      
+
   return a[0];
 }
 
@@ -1694,6 +1749,6 @@ void bin_axis(int isub,int msub,float xmin,float xmax,float ymin,float ymax)
     sprintf(s,"%d",isub+i);
     cpgtick(xmin,ymax,xmax,ymax,(x-xmin)/(xmax-xmin),0.5,0.5,-0.6,0.0,s);
   }
- 
+
   return;
 }
