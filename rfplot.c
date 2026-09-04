@@ -55,7 +55,6 @@ void versafit(int m,int n,double *a,double *da,
               double dchisq,double tol,char *opt);
 
 double chisq_gaussian(double a[]);
-
 float fit_gaussian_point(struct spectrogram s,float x,float y,
                          struct select sel,int site_id,int graves);
 
@@ -72,6 +71,8 @@ void format_catalog_id(int satno,int numeric_ids,char *out,size_t out_size)
     snprintf(out,out_size,"%s",alpha5);
   }
 }
+static double peak_delta_logparab(struct spectrogram s, int i, int jmax);  //*** new parabolic function
+static int parabolic_mode=0;   //*** 0=legacy, 1=parabolic (Step 1: toggle only, not used yet)
 
 int main(int argc,char *argv[])
 {
@@ -92,6 +93,9 @@ int main(int argc,char *argv[])
   float xmin,xmax,ymin,ymax,zmin,zmax=1.0;
   int i,j,k,flag=0,sn,maxflag=0;
   int redraw=1,mode=0,posn=0,click=0,graves=0,grid=0,binaxis=0,inside_window;
+
+
+
   float dt,zzmax,s1,s2,z,za,sigma,zs,zm;
   int ix,iy,isub=0,nx,ny,jx=-1,jy=-1;
   int i0,j0,i1,j1,jmax;
@@ -452,6 +456,7 @@ int main(int argc,char *argv[])
       printf("c        Center view\n");
       printf("C        Toggle through color maps\n");
       printf("p/right  Toggle overlays\n");
+      printf("P        Toggle peak->frequency mode (legacy/parabolic)\n");
       printf("a        Toggle subint/bin file horizontal axis\n");
       printf("n        Toggle display of satellite names in overlay\n");
       printf("N        Use numeric catalog IDs instead of Alpha-5\n");
@@ -735,7 +740,8 @@ int main(int argc,char *argv[])
       if (j1>=s.nchan)
 	j1=s.nchan-1;
 
-      file=fopen("out.dat","w");
+      //file=fopen("out.dat","w");
+      file = fopen(parabolic_mode ? "out_p.dat" : "out.dat", "w");
       // Loop over image
       for (i=i0;i<i1;i++) {
 	zzmax=0.0;
@@ -757,10 +763,22 @@ int main(int argc,char *argv[])
 	zs=sqrt(s2/(float) sn-za*za);
 	sigma=(zzmax-za)/zs;
 
-	f=s.freq-0.5*s.samp_rate+(double) jmax*s.samp_rate/(double) s.nchan;
+	//*** f=s.freq-0.5*s.samp_rate+(double) jmax*s.samp_rate/(double) s.nchan;
+        double delta, bin, f_old, f_new;
+
+        f_old = s.freq - 0.5*s.samp_rate + (double) jmax * s.samp_rate / (double) s.nchan;
+
+        delta = peak_delta_logparab(s, i, jmax);
+        bin   = (double) jmax + delta;
+
+        f_new = s.freq - 0.5*s.samp_rate + bin * s.samp_rate / (double) s.nchan;
+
+        // Keep output format identical: write one frequency value as before
+        f = parabolic_mode ? f_new : f_old;
 	if (sigma>5.0 && s.mjd[i]>1.0) {
 	  if (graves==0)
-	    fprintf(file,"%lf %lf %f %d\n",s.mjd[i],f,zzmax,site_id);
+	    //fprintf(file,"%lf %lf %f %d\n",s.mjd[i],f,zzmax,site_id);
+            fprintf(file,"%lf %lf %f %d\n", s.mjd[i], f, zzmax, site_id);
 	  else
 	    fprintf(file,"%lf %lf %f %d 9999\n",s.mjd[i],f,zzmax,site_id);
 	  cpgpt1((float) i,(float) jmax,17);
@@ -795,6 +813,15 @@ int main(int argc,char *argv[])
       else if (foverlay==1)
 	foverlay=0;
       redraw=1;
+    }
+
+    //*** Toggle peak->frequency mode (Step 1: toggle only; not wired into math yet)
+    if (c=='P') {
+      parabolic_mode = !parabolic_mode;
+      if (parabolic_mode)
+        printf("Peak->freq mode: PARABOLIC (fractional bin)\n");
+      else
+        printf("Peak->freq mode: LEGACY (integer bin)\n");
     }
 
     // Toggle display of satellite names in overlay
@@ -1185,7 +1212,7 @@ struct trace fit_trace(struct spectrogram s,struct select sel,int site_id,int gr
 {
   int i,j,k,l,sn;
   int i0,i1,j0,j1,jmax;
-  double f;
+  double f, delta, bin, f_old, f_new;
   float x,y,s1,s2,z,za,zs,zm,sigma;
   struct trace t;
   FILE *file;
@@ -1198,7 +1225,8 @@ struct trace fit_trace(struct spectrogram s,struct select sel,int site_id,int gr
   t.za=(float *) malloc(sizeof(float)*t.n);
 
   // Open file
-  file=fopen("out.dat","w");
+  //*** file=fopen("out.dat","w");
+  file = fopen(parabolic_mode ? "out_p.dat" : "out.dat", "w");
 
   // Loop over selected regions
   for (k=0,l=0;k<sel.n-1;k++) {
@@ -1241,7 +1269,16 @@ struct trace fit_trace(struct spectrogram s,struct select sel,int site_id,int gr
 
       // Store
       if (sigma>sel.sigma && s.mjd[i]>1.0) {
-	f=s.freq-0.5*s.samp_rate+(double) jmax*s.samp_rate/(double) s.nchan;
+	//*** f=s.freq-0.5*s.samp_rate+(double) jmax*s.samp_rate/(double) s.nchan;
+        f_old = s.freq - 0.5*s.samp_rate + (double) jmax * s.samp_rate / (double) s.nchan;
+
+        delta = peak_delta_logparab(s, i, jmax);
+        bin   = (double) jmax + delta;
+
+        f_new = s.freq - 0.5*s.samp_rate + bin * s.samp_rate / (double) s.nchan;
+
+        // keep same output format; only choose which f is written
+        f = parabolic_mode ? f_new : f_old;
 	if (graves==0)
 	  fprintf(file,"%lf %lf %f %d\n",s.mjd[i],f,sigma,site_id);
 	else
@@ -1752,3 +1789,54 @@ void bin_axis(int isub,int msub,float xmin,float xmax,float ymin,float ymax)
 
   return;
 }
+
+//*** new parabolic function
+static double peak_delta_logparab(struct spectrogram s, int i, int jmax)
+{
+  // 3-bin log-parabolic interpolation around peak bin jmax:
+  // delta = 0.5*(p1 - p3) / (p1 - 2*p2 + p3)
+  // clamp delta to [-0.5, +0.5]
+  //
+  // s.z is indexed as s.z[i + s.nsub * j], where:
+  //   i = subint index (0..s.nsub-1)
+  //   j = channel/bin index (0..s.nchan-1)
+
+  double z1, z2, z3;
+  double p1, p2, p3;
+  double denom, delta;
+
+  // Boundary safety: need jmax-1 and jmax+1 valid
+  if (jmax <= 0 || jmax >= (s.nchan - 1))
+    return 0.0;
+
+  // Fetch neighbor magnitudes
+  z1 = (double) s.z[i + s.nsub * (jmax - 1)];
+  z2 = (double) s.z[i + s.nsub * (jmax    )];
+  z3 = (double) s.z[i + s.nsub * (jmax + 1)];
+
+  // log() safety: if any bin is <= 0, interpolation is invalid
+  if (!(z1 > 0.0 && z2 > 0.0 && z3 > 0.0))
+    return 0.0;
+
+  p1 = log(z1);
+  p2 = log(z2);
+  p3 = log(z3);
+
+  denom = (p1 - 2.0*p2 + p3);
+  if (denom == 0.0)
+    return 0.0;
+
+  delta = 0.5 * (p1 - p3) / denom;
+
+  // Clamp
+  if (delta < -0.5) delta = -0.5;
+  if (delta >  0.5) delta =  0.5;
+
+  // Extra safety against NaN/inf
+  if (!isfinite(delta))
+    return 0.0;
+
+  return delta;
+}
+
+
