@@ -4,6 +4,22 @@
 
 The software is designed for *linux* operating systems, and will work with most software defined radios (SDRs), certainly those that are supported by http://www.gnuradio.org. The software comes with tools for data acquisition, performing FFTs to generate timestamped spectrograms (waterfall plots), and analysis, to extract and analyse Doppler curves.
 
+
+About this fork
+---------------
+
+This repository is a fork of the original [STRF](https://github.com/cbassa/strf) project developed and maintained by Cees Bassa. The original STRF repository remains the upstream source for the core project.
+
+This fork is maintained by Scott Tilley and carries additional changes intended to extend STRF while retaining the original processing workflow and compatibility wherever practical.
+
+Changes relative to the upstream STRF repository currently include:
+
+* **Alpha-5 satellite catalog support** — support for Alpha-5 catalog identifiers has been added across the relevant STRF tools, with an option to retain numeric catalog-ID display where required.
+* **Optional sub-bin peak interpolation in `rfplot`** — `rfplot` can optionally refine the detected FFT peak using a three-point log-parabolic interpolation around the integer peak bin. This reduces FFT-bin quantization in exported Doppler tracks without changing the FFT, integration time, detection logic, or `rffft`.
+* **Legacy and refined Doppler output remain distinct** — the `P` runtime toggle switches between the original integer-bin frequency mapping and the parabolic fractional-bin mapping. Legacy output remains `out.dat`, while the refined parabolic result is written to `out_p.dat`.
+
+Unless noted above, the underlying STRF workflow and behaviour remain based on the upstream project.
+
 Install
 ------
 
