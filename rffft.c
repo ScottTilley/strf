@@ -1,5 +1,7 @@
 #include <stdio.h>
 #include <math.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <fftw3.h>
@@ -53,13 +55,17 @@ int main(int argc,char *argv[])
   int32_t *wbuf;
   float *z,length,fchan=100.0,tint=1.0,zavg,zstd,*zw;
   char *cz;
-  double freq,samp_rate,mjd,freqmin=-1,freqmax=-1;
+  double freq=NAN,samp_rate=NAN,mjd,freqmin=-1,freqmax=-1;
   struct timeval start,end;
   char tbuf[30],nfd[32],header[256]="";
   int sign=1;
   int parse_params_from_filename = 0;
   sox_format_t * wav_reader = NULL;
   int flag_x2=0,flag_x4=0,fac=1;
+  int nin, bin;
+  double df, out_freq, out_bw, first_freq;
+  fftwf_complex *iq=NULL, *spec=NULL;
+  fftwf_plan interp_forward=NULL, interp_inverse=NULL;
 
   // Read arguments
   if (argc>1) {
@@ -124,11 +130,13 @@ int main(int argc,char *argv[])
 
       case '2':
 	flag_x2=1;
+	flag_x4=0;
 	fac=2;
 	break;
 
       case '4':
 	flag_x4=1;
+	flag_x2=0;
 	fac=4;
 	break;
 
@@ -200,32 +208,51 @@ int main(int argc,char *argv[])
     samp_rate = wav_reader->signal.rate;
   }
 
-  // Ensure integer number of spectra per subintegration
+  // Keep the original input block duration. Interpolation increases only
+  // the internal FFT length, not the number of input samples consumed.
+  if (!isfinite(freq) || !isfinite(samp_rate) || samp_rate<=0 ||
+      !isfinite(fchan) || fchan<=0 || !isfinite(tint) || tint<=0 ||
+      samp_rate/fchan<2 || samp_rate/fchan>INT_MAX/fac || nuse<1 || nsub<1) {
+    fprintf(stderr,"Invalid frequency, sample rate, channel size or integration settings\n");
+    return 1;
+  }
   tint=ceil(fchan*tint)/fchan;
+  nin=(int)(samp_rate/fchan);
+  nchan=fac*nin;
+  nint=(int)(tint*samp_rate/nin+1e-6);
+  if (nint<1) nint=1;
+  tint=(double)nint*nin/samp_rate;
 
-  // Number of channels
-  nchan=(int) (samp_rate/fchan);
-
-  // Number of integrations
-  nint=(int) (tint*(float) samp_rate/(float) nchan);
-
-  // Get channel range
-  if (freqmin>0.0 && freqmax>0.0) {
-    imin=(int) ((freqmin-freq+0.5*samp_rate)/fchan);
-    imax=(int) ((freqmax-freq+0.5*samp_rate)/fchan);
-    if (imin<0 || imin>=nchan || imax<0 || imax>=nchan || imax<=imin) {
-      fprintf(stderr,"Output frequency range (%.3lf MHz -> %.3lf MHz) incompatible with\ninput settings (%.3lf MHz center frequency, %.3lf MHz sample rate)!\n",freqmin*1e-6,freqmax*1e-6,freq*1e-6,samp_rate*1e-6);
-      return -1;
+  // Frequency coordinates in original RF units, not multiplied offsets.
+  // STRF readers define bin j as FREQ - BW/2 + j*BW/NCHAN.
+  df=samp_rate/nchan;
+  first_freq=freq-(nchan/2)*df;
+  imin=0;
+  imax=nchan;
+  if (freqmin>0.0 || freqmax>0.0) {
+    if (freqmax<=freqmin || freqmin<first_freq ||
+        freqmax>first_freq+samp_rate) {
+      fprintf(stderr,"Output frequency range incompatible with input bandwidth\n");
+      return 1;
+    }
+    imin=(int)ceil((freqmin-first_freq)/df-1e-8);
+    imax=(int)ceil((freqmax-first_freq)/df-1e-8);
+    if (imin<0 || imax>nchan || imax<=imin) {
+      fprintf(stderr,"Empty or invalid output frequency range\n");
+      return 1;
     }
     partial=1;
   }
-  
+  out_bw=(imax-imin)*df;
+  out_freq=first_freq+imin*df+0.5*out_bw;
+
   // Dump statistics
   printf("Filename: %s\n", (strlen(infname) ? infname : "stdin"));
   printf("Frequency: %f MHz\n",freq*1e-6);
-  printf("Bandwidth: %f MHz\n",samp_rate*1e-6);
+  printf("Bandwidth: %f MHz\n",out_bw*1e-6);
+  printf("Internal sample rate: %f Hz (interpolation x%d)\n",samp_rate*fac,fac);
   printf("Sampling time: %f us\n",1e6/samp_rate);
-  printf("Number of channels: %d\n",nchan);
+  printf("Number of channels: %d\n",imax-imin);
   printf("Channel size: %f Hz\n",samp_rate/(float) nchan);
   printf("Integration time: %f s\n",tint);
   printf("Number of averaged spectra: %d\n",nint);
@@ -235,13 +262,23 @@ int main(int argc,char *argv[])
   // Allocate
   c=fftwf_malloc(sizeof(fftwf_complex)*nchan);
   d=fftwf_malloc(sizeof(fftwf_complex)*nchan);
-  ibuf=(int16_t *) malloc(sizeof(int16_t)*2*nchan);
-  cbuf=(char *) malloc(sizeof(char)*2*nchan);
-  fbuf=(float *) malloc(sizeof(float)*2*nchan);
-  wbuf = (int32_t *)malloc(sizeof(int32_t) * 2 * nchan);
+  ibuf=(int16_t *) malloc(sizeof(int16_t)*2*nin);
+  cbuf=(char *) malloc(sizeof(char)*2*nin);
+  fbuf=(float *) malloc(sizeof(float)*2*nin);
+  wbuf = (int32_t *)malloc(sizeof(int32_t) * 2 * nin);
   z=(float *) malloc(sizeof(float)*nchan);
   cz=(char *) malloc(sizeof(char)*nchan);
   zw=(float *) malloc(sizeof(float)*nchan);
+
+  if (fac>1) {
+    iq=fftwf_malloc(sizeof(fftwf_complex)*nin);
+    spec=fftwf_malloc(sizeof(fftwf_complex)*nin);
+  }
+  if (!c || !d || !ibuf || !cbuf || !fbuf || !wbuf || !z || !cz || !zw ||
+      (fac>1 && (!iq || !spec))) {
+    fprintf(stderr,"Cannot allocate FFT buffers\n");
+    return 1;
+  }
 
   // Compute window
   for (i=0;i<nchan;i++)
@@ -250,6 +287,15 @@ int main(int argc,char *argv[])
 
   // Plan
   fft=fftwf_plan_dft_1d(nchan,c,d,FFTW_FORWARD,FFTW_ESTIMATE);
+
+  if (fac>1) {
+    interp_forward=fftwf_plan_dft_1d(nin,iq,spec,FFTW_FORWARD,FFTW_ESTIMATE);
+    interp_inverse=fftwf_plan_dft_1d(nchan,d,c,FFTW_BACKWARD,FFTW_ESTIMATE);
+  }
+  if (!fft || (fac>1 && (!interp_forward || !interp_inverse))) {
+    fprintf(stderr,"Cannot create FFT plans\n");
+    return 1;
+  }
 
   // Create prefix
   if (realtime==1) {
@@ -290,46 +336,54 @@ int main(int argc,char *argv[])
       
       // Integrate
       for (j=0;j<nint;j++) {
-	// Read buffer
-	if (informat=='i')
-	  nbytes=fread(ibuf,sizeof(int16_t),2*nchan,infile);
-	else if (informat=='c')
-	  nbytes=fread(cbuf,sizeof(char),2*nchan,infile);
-	else if (informat=='f')
-	  nbytes=fread(fbuf,sizeof(float),2*nchan,infile);
-	else if (informat == 'w')
-	  nbytes = sox_read(wav_reader, wbuf, 2 * nchan);
+        // Read original-rate complex IQ samples.
+        if (informat=='i')
+          nbytes=fread(ibuf,sizeof(int16_t),2*nin,infile);
+        else if (informat=='c')
+          nbytes=fread(cbuf,sizeof(char),2*nin,infile);
+        else if (informat=='f')
+          nbytes=fread(fbuf,sizeof(float),2*nin,infile);
+        else
+          nbytes=sox_read(wav_reader,wbuf,2*nin);
 
-	// End on empty buffer
-	if (nbytes==0)
-	  break;
+        // Do not transform a short block containing stale samples.
+        if (nbytes!=2*nin) {
+          nbytes=0;
+          break;
+        }
+        if (j%nuse!=0) continue;
 
-	// Skip buffer
-	if (j%nuse!=0)
-	  continue;
+        // In normal mode retain the original windowed FFT path.
+        // In PSK modes reconstruct complex IQ before applying any window.
+        fftwf_complex *input=fac>1 ? iq : c;
+        for (i=0;i<nin;i++) {
+          float re,im,w=fac>1 ? 1.0f : zw[i];
+          if (informat=='i') {
+            re=ibuf[2*i]/32768.0f; im=ibuf[2*i+1]/32768.0f;
+          } else if (informat=='c') {
+            re=cbuf[2*i]/256.0f; im=cbuf[2*i+1]/256.0f;
+          } else if (informat=='f') {
+            re=fbuf[2*i]; im=fbuf[2*i+1];
+          } else {
+            re=wbuf[2*i]/2147483648.0f; im=wbuf[2*i+1]/2147483648.0f;
+          }
+          input[i][0]=re*w;
+          input[i][1]=im*w*sign;
+        }
 
-	// Unpack 
-	if (informat=='i') {
-	  for (i=0;i<nchan;i++) {
-	    c[i][0]=(float) ibuf[2*i]/32768.0*zw[i];
-	    c[i][1]=(float) ibuf[2*i+1]/32768.0*zw[i]*sign;
-	  } 
-	} else if (informat=='c') {
-	  for (i=0;i<nchan;i++) {
-	    c[i][0]=(float) cbuf[2*i]/256.0*zw[i];
-	    c[i][1]=(float) cbuf[2*i+1]/256.0*zw[i]*sign;
-	  } 
-	} else if (informat=='f') {
-	  for (i=0;i<nchan;i++) {
-	    c[i][0]=(float) fbuf[2*i]*zw[i];
-	    c[i][1]=(float) fbuf[2*i+1]*zw[i]*sign;
-	  }
-	} else if (informat == 'w') {
-	  for (i = 0; i < nchan; i++) {
-	    c[i][0] = (float) wbuf[2*i] / 2147483648 * zw[i];
-	    c[i][1] = (float) wbuf[2*i+1] / 2147483648 * zw[i] * sign;
-	  }
-	}
+        if (fac>1) {
+          // Complex band-limited block interpolation: zero-pad the middle
+          // of the unshifted spectrum, retaining positive and negative bins.
+          // FFTW backward transforms are unnormalized.
+          fftwf_execute(interp_forward);
+          memset(d,0,sizeof(fftwf_complex)*nchan);
+          for (i=0;i<nin;i++) {
+            bin=(i<(nin+1)/2) ? i : i+nchan-nin;
+            d[bin][0]=spec[i][0]/nin;
+            d[bin][1]=spec[i][1]/nin;
+          }
+          fftwf_execute(interp_inverse);
+        }
 
 	// Square once
 	if (flag_x2 || flag_x4) {
@@ -351,20 +405,28 @@ int main(int argc,char *argv[])
 	  }
 	}
 	
+        // Window the recovered carrier, rather than raising the window
+        // itself to the second or fourth power.
+        if (fac>1) {
+          for (i=0;i<nchan;i++) {
+            c[i][0]*=zw[i];
+            c[i][1]*=zw[i];
+          }
+        }
+
 	// Execute
 	fftwf_execute(fft);
 	
 	// Add
 	for (i=0;i<nchan;i++) {
-	  if (i<nchan/2)
-	    l=i+nchan/2;
-	  else
-	    l=i-nchan/2;
+	  l=(i+nchan/2)%nchan;
 	  
 	  //z[l]+=sqrt(d[i][0]*d[i][0]+d[i][1]*d[i][1]);
 	  z[l]+=d[i][0]*d[i][0]+d[i][1]*d[i][1];
 	}
       }
+
+      if (j==0 && nbytes==0) break;
 
       // Log end time
       gettimeofday(&end,0);
@@ -411,14 +473,14 @@ int main(int argc,char *argv[])
       // Header
       if (partial==0) {
 	if (outformat=='f') 
-	  sprintf(header,"HEADER\nUTC_START    %s\nFREQ         %lf Hz\nBW           %lf Hz\nLENGTH       %f s\nNCHAN        %d\nNSUB         %d\nEND\n",nfd,freq,samp_rate/fac,length,nchan,nsub);
+	  sprintf(header,"HEADER\nUTC_START    %s\nFREQ         %lf Hz\nBW           %lf Hz\nLENGTH       %f s\nNCHAN        %d\nNSUB         %d\nEND\n",nfd,out_freq,out_bw,length,nchan,nsub);
 	else if (outformat=='c')
-	  sprintf(header,"HEADER\nUTC_START    %s\nFREQ         %lf Hz\nBW           %lf Hz\nLENGTH       %f s\nNCHAN        %d\nNSUB         %d\nNBITS         8\nMEAN         %e\nRMS          %e\nEND\n",nfd,freq,samp_rate/fac,length,nchan,nsub,zavg,zstd);
+	  sprintf(header,"HEADER\nUTC_START    %s\nFREQ         %lf Hz\nBW           %lf Hz\nLENGTH       %f s\nNCHAN        %d\nNSUB         %d\nNBITS         8\nMEAN         %e\nRMS          %e\nEND\n",nfd,out_freq,out_bw,length,nchan,nsub,zavg,zstd);
       } else if (partial==1) {
 	if (outformat=='f') 
-	  sprintf(header,"HEADER\nUTC_START    %s\nFREQ         %lf Hz\nBW           %lf Hz\nLENGTH       %f s\nNCHAN        %d\nNSUB         %d\nEND\n",nfd,0.5*(freqmax+freqmin),(freqmax-freqmin)/fac,length,imax-imin,nsub);
+	  sprintf(header,"HEADER\nUTC_START    %s\nFREQ         %lf Hz\nBW           %lf Hz\nLENGTH       %f s\nNCHAN        %d\nNSUB         %d\nEND\n",nfd,out_freq,out_bw,length,imax-imin,nsub);
 	else if (outformat=='c')
-	  sprintf(header,"HEADER\nUTC_START    %s\nFREQ         %lf Hz\nBW           %lf Hz\nLENGTH       %f s\nNCHAN        %d\nNSUB         %d\nNBITS         8\nMEAN         %e\nRMS          %e\nEND\n",nfd,0.5*(freqmax+freqmin),(freqmax-freqmin)/fac,length,imax-imin,nsub,zavg,zstd);
+	  sprintf(header,"HEADER\nUTC_START    %s\nFREQ         %lf Hz\nBW           %lf Hz\nLENGTH       %f s\nNCHAN        %d\nNSUB         %d\nNBITS         8\nMEAN         %e\nRMS          %e\nEND\n",nfd,out_freq,out_bw,length,imax-imin,nsub,zavg,zstd);
       }
       // Limit output
       if (!quiet)
@@ -443,11 +505,9 @@ int main(int argc,char *argv[])
     }
 
     // Break;
+    fclose(outfile);
     if (nbytes==0)
       break;
-    
-    // Close file
-    fclose(outfile);
   }
 
   if (informat != 'w') {
@@ -462,6 +522,10 @@ int main(int argc,char *argv[])
 
   // Destroy plan
   fftwf_destroy_plan(fft);
+  if (interp_forward) fftwf_destroy_plan(interp_forward);
+  if (interp_inverse) fftwf_destroy_plan(interp_inverse);
+  if (iq) fftwf_free(iq);
+  if (spec) fftwf_free(spec);
 
   // Deallocate
   free(ibuf);

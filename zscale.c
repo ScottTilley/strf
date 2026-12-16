@@ -15,7 +15,7 @@
 void zsc_sample(struct spectrogram *image, int maxpix, double *samples, int *nsamples) {
     int nc = image->nchan;
     int nl = image->nsub;
-    double stride = fmax(1.0, sqrt((nc - 1) * (nl - 1) / (double)maxpix));
+    double stride = fmax(1.0, sqrt((double)(nc - 1) * (nl - 1) / maxpix));
     int istride = (int)stride;
 
     int count = 0;
@@ -25,7 +25,7 @@ void zsc_sample(struct spectrogram *image, int maxpix, double *samples, int *nsa
                 *nsamples = count;
                 return;
             }
-            samples[count++] = image->z[i * nl + j];
+            samples[count++] = image->z[(size_t)i * nl + j];
         }
     }
     *nsamples = count;
@@ -157,6 +157,7 @@ int compare_doubles(const void *a, const void *b) {
 void zscale(struct spectrogram *image, int nsamples, double contrast, double *z1, double *z2) {
     double *samples = (double *)malloc(nsamples * sizeof(double));
     int npix;
+    if (!samples) { *z1=image->zmin; *z2=image->zmax; return; }
 
     zsc_sample(image, nsamples, samples, &npix);
 

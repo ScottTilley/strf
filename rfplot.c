@@ -5,11 +5,14 @@
 #include <ctype.h>
 #include <cpgplot.h>
 #include <getopt.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "sgdp4h.h"
 #include "satutl.h"
 #include "rftime.h"
 #include "rfio.h"
+#include "rfpeak.h"
 #include "rftrace.h"
 
 #define LIM 128
@@ -109,7 +112,7 @@ int main(int argc,char *argv[])
   char stime[16];
   double fmin,fmax,fcen,f;
   FILE *file;
-  int arg=0,nsub=3600,nbin=1;
+  int arg=0,nsub=-1,nbin=1;
   double f0=0.0,df0=0.0;
   int foverlay=1;
   struct trace *t,tf;
@@ -118,6 +121,11 @@ int main(int argc,char *argv[])
   char *env;
   int site_id=0;
   int cmap=2;
+  int peak_display=1;
+  int screen_device, export_device=0;
+  char export_path[4096], export_spec[4110];
+  struct rfpeak_cache peak_cache={0};
+  int peak_cache_attempted=0;
   double foff=0.0,mjdgrid=0.0;
   int jj0,jj1;
   int show_names = 0;
@@ -269,7 +277,8 @@ int main(int argc,char *argv[])
   t=compute_trace(tlefile,s.mjd,s.nsub,site_id,s.freq*1e-6,s.samp_rate*1e-6,&nsat,graves,freqlist);
   printf("Traces for %d objects for location %d\n",nsat,site_id);
 
-  cpgopen("/xs");
+  screen_device=cpgopen("/xs");
+  if (screen_device<=0) { free_spectrogram(s); return 1; }
   cpgsch(0.8);
   //  cpgpap(12.5,0.55);
   cpgask(0);
@@ -317,17 +326,66 @@ int main(int argc,char *argv[])
       cpgsvp(0.1,0.95,0.1,0.95);
       cpgswin(xmin,xmax,ymin,ymax);
 
-      if (cmap==3) {
-	cpggray(s.z,s.nsub,s.nchan,1,s.nsub,1,s.nchan,zmax,zmin,tr);
-      } else {
-	if (cmap==0)
-	  cpgctab(cool_l,cool_r,cool_g,cool_b,9,1.0,0.5);
-	else if (cmap==1)
-	  cpgctab(heat_l,heat_r,heat_g,heat_b,9,1.0,0.5);
-	else if (cmap==2)
-	  cpgctab(viridis_l,viridis_r,viridis_g,viridis_b,256,1.0,0.5);
-	cpgimag(s.z,s.nsub,s.nchan,1,s.nsub,1,s.nchan,zmin,zmax,tr);
+      /* Query viewport in device pixels, not normalized coordinates. */
+      float px0,px1,py0,py1;
+      cpgqvp(3,&px0,&px1,&py0,&py1);
+      float *image=s.z;
+      float *reduced=NULL;
+      int dx=s.nsub,dy=s.nchan;
+      float display_tr[6];
+      memcpy(display_tr,tr,sizeof(display_tr));
+      if (peak_display && isfinite(xmin) && isfinite(xmax) &&
+          isfinite(ymin) && isfinite(ymax) && xmax>xmin && ymax>ymin &&
+          isfinite(px1-px0) && isfinite(py1-py0)) {
+        int xa=(int)floor(fmaxf(0,fminf(s.nsub,xmin)));
+        int xb=(int)ceil(fmaxf(0,fminf(s.nsub,xmax)));
+        int ya=(int)floor(fmaxf(0,fminf(s.nchan,ymin)));
+        int yb=(int)ceil(fmaxf(0,fminf(s.nchan,ymax)));
+        if (xb>xa && yb>ya) {
+          int nx=(int)__builtin_fmax(1,__builtin_fmin(xb-xa, floor(fabs(px1-px0)*(xb-xa)/((double)xmax-xmin))));
+          int ny=(int)__builtin_fmax(1,__builtin_fmin(yb-ya, floor(fabs(py1-py0)*(yb-ya)/((double)ymax-ymin))));
+          if (nx<xb-xa || ny<yb-ya) {
+            if (!peak_cache_attempted && (xb-xa)/nx>=8 && (yb-ya)/ny>=8) {
+              peak_cache_attempted=1;
+              rfpeak_build(&peak_cache,s.z,s.nsub,s.nchan);
+            }
+            reduced=rfpeak_resample(peak_cache.n?&peak_cache:NULL,s.z,s.nsub,s.nchan,xa,xb,ya,yb,nx,ny,zmin);
+            if (reduced) {
+              image=reduced; dx=nx; dy=ny;
+              display_tr[1]=(float)(xb-xa)/nx;
+              display_tr[5]=(float)(yb-ya)/ny;
+              display_tr[0]=xa-0.5f*display_tr[1];
+              display_tr[3]=ya-0.5f*display_tr[5];
+            } else fprintf(stderr,"Peak display allocation failed; using original image.\n");
+          }
+        }
       }
+      if (cmap!=3) {
+        if (cmap==0)
+          cpgctab(cool_l,cool_r,cool_g,cool_b,9,1.0,0.5);
+        else if (cmap==1)
+          cpgctab(heat_l,heat_r,heat_g,heat_b,9,1.0,0.5);
+        else if (cmap==2)
+          cpgctab(viridis_l,viridis_r,viridis_g,viridis_b,256,1.0,0.5);
+      }
+      /* Limit PNG image scanline widths; some PGPLOT PNG drivers
+         truncate long pixel runs. Keep the interactive path unchanged. */
+      int strip=dx;
+      if (export_device>0 && isfinite(px1-px0) && fabsf(px1-px0)>512) {
+        double pixels_per_bin=fabs(px1-px0)*display_tr[1]/((double)xmax-xmin);
+        if (pixels_per_bin>0)
+          strip=(int)__builtin_fmax(1,__builtin_fmin(dx,floor(512/pixels_per_bin)));
+      }
+      for (int left=1; left<=dx;) {
+        int right=left+(strip<dx-left+1?strip:dx-left+1)-1;
+        if (cmap==3)
+          cpggray(image,dx,dy,left,right,1,dy,zmax,zmin,display_tr);
+        else
+          cpgimag(image,dx,dy,left,right,1,dy,zmin,zmax,display_tr);
+        if (right==dx) break;
+        left=right+1;
+      }
+      free(reduced);
 
       // Pixel axis
       //cpgbox("CTSM1",0.,0,"CTSM1",0.,0);
@@ -364,6 +422,7 @@ int main(int argc,char *argv[])
       int imin = (int) xmin;
       if (imin < 0)
           imin = 0;
+      if (imin >= s.nsub) imin=s.nsub-1;
       mjd2nfd(s.mjd[imin], nfd);
       sprintf(xlabel,"UT Date: %.10s",nfd);
       cpglab(xlabel,ylabel," ");
@@ -420,6 +479,12 @@ int main(int argc,char *argv[])
 	cpgsls(1);
 
       }
+      if (export_device>0) {
+        cpgclos();
+        cpgslct(screen_device);
+        export_device=0;
+        printf("PNG export finished: %s\n",export_path);
+      }
       redraw=0;
     }
 
@@ -436,6 +501,7 @@ int main(int argc,char *argv[])
 
     // Help
     if (c=='h') {
+      printf("e        Export current view to PNG beside observation files (size menu in terminal)\n");
       printf("q        Quit\n");
       printf("k        Plot grid (not sure what it does)\n");
       printf("t        Locate traces\n");
@@ -456,6 +522,7 @@ int main(int argc,char *argv[])
       printf("c        Center view\n");
       printf("C        Toggle through color maps\n");
       printf("p/right  Toggle overlays\n");
+      printf("M        Toggle multiresolution peak-preserving display (default ON)\n");
       printf("P        Toggle peak->frequency mode (legacy/parabolic)\n");
       printf("a        Toggle subint/bin file horizontal axis\n");
       printf("n        Toggle display of satellite names in overlay\n");
@@ -478,6 +545,99 @@ int main(int argc,char *argv[])
     // Quit
     if (c=='q')
       break;
+
+    if (c=='e') {
+      unsigned int sequence=0;
+      int first=(int)floor(fmaxf(0,fminf(s.nsub-1,xmin)));
+      int last=(int)ceil(fmaxf(1,fminf(s.nsub,xmax)))-1;
+      /* Missing integrations have zero MJD; use only valid visible samples. */
+      while (first<=last && (!isfinite(s.mjd[first]) || s.mjd[first]<=1.0)) first++;
+      while (last>=first && (!isfinite(s.mjd[last]) || s.mjd[last]<=1.0)) last--;
+      if (first>last) {
+        fprintf(stderr,"No valid observation timestamps in current view.\n");
+        continue;
+      }
+      char start[32], end[32], a[32], b[32];
+      mjd2nfd(s.mjd[first],start);
+      mjd2nfd(s.mjd[last],end);
+      snprintf(a,sizeof a,"%.4s%.2s%.2sT%.2s%.2s%.2sZ",start,start+5,start+8,start+11,start+14,start+17);
+      snprintf(b,sizeof b,"%.4s%.2s%.2sT%.2s%.2s%.2sZ",end,end+5,end+8,end+11,end+14,end+17);
+      double center=(s.freq-0.5*s.samp_rate+0.5*((double)ymin+ymax)*s.samp_rate/s.nchan)*1e-6;
+      int written;
+      int width=3840,height=2160,choice=4;
+      char line[128],tail;
+      char png_width[16],png_height[16];
+      float x0,x1,y0,y1;
+      printf("\nPNG export size (choose in terminal):\n"
+             "1 Current window\n2 Full HD 1920x1080\n"
+             "3 QHD 2560x1440\n4 UHD 3840x2160 (default)\n"
+             "5 Ultrawide 3440x1440\n6 Publication 3000x2000\n"
+             "7 Square 2000x2000\n8 Custom\n0 Cancel\nChoice [4]: ");
+      fflush(stdout);
+      if (!fgets(line,sizeof line,stdin)) continue;
+      if (line[0]!='\n' && sscanf(line,"%d %c",&choice,&tail)!=1) continue;
+      switch (choice) {
+      case 0: continue;
+      case 1:
+        cpgqvsz(3,&x0,&x1,&y0,&y1);
+        width=(int)lroundf(fabsf(x1-x0));
+        height=(int)lroundf(fabsf(y1-y0));
+        break;
+      case 2: width=1920; height=1080; break;
+      case 3: width=2560; height=1440; break;
+      case 4: break;
+      case 5: width=3440; height=1440; break;
+      case 6: width=3000; height=2000; break;
+      case 7: width=2000; height=2000; break;
+      case 8:
+        printf("Width height in pixels: "); fflush(stdout);
+        if (!fgets(line,sizeof line,stdin) || sscanf(line,"%d %d %c",&width,&height,&tail)!=2) continue;
+        break;
+      default: fprintf(stderr,"Invalid PNG preset\n"); continue;
+      }
+      if (width<256 || height<256 || width>8192 || height>8192) {
+        fprintf(stderr,"PNG dimensions must be 256 to 8192 pixels\n"); continue;
+      }
+      snprintf(png_width,sizeof png_width,"%d",width);
+      snprintf(png_height,sizeof png_height,"%d",height);
+      do {
+        if (sequence==0)
+          written=snprintf(export_path,sizeof export_path,"%s_%s_%s_%.6fMHz.png",path,a,b,center);
+        else
+          written=snprintf(export_path,sizeof export_path,"%s_%s_%s_%.6fMHz_%u.png",path,a,b,center,sequence);
+        ++sequence;
+      } while (written>=0 && (size_t)written<sizeof export_path && access(export_path,F_OK)==0);
+      if (written<0 || (size_t)written>=sizeof export_path) {
+        fprintf(stderr,"PNG export path too long\n");
+        continue;
+      }
+      snprintf(export_spec,sizeof(export_spec),"%s/PNG",export_path);
+      if (setenv("PGPLOT_PNG_WIDTH",png_width,1)!=0 ||
+          setenv("PGPLOT_PNG_HEIGHT",png_height,1)!=0) {
+        perror("PNG dimensions"); continue;
+      }
+      export_device=cpgopen(export_spec);
+      if (export_device<=0) {
+        fprintf(stderr,"Cannot open PNG device: %s\n",export_path);
+        cpgslct(screen_device);
+        export_device=0;
+        continue;
+      }
+      cpgask(0);
+      cpgpap(0.0f,(float)height/width);
+      printf("Requested PNG size: %d x %d pixels\n",width,height);
+      cpgsch(0.8);
+      cpgscf(2);
+      redraw=1;
+      continue;
+    }
+
+    if (c=='M') {
+      peak_display=!peak_display;
+      printf("Peak-preserving display: %s\n",peak_display?"ON":"OFF");
+      redraw=1;
+      continue;
+    }
 
     // Toggle bin axis
     if (c=='a') {
@@ -644,8 +804,8 @@ int main(int argc,char *argv[])
 	zzmax=0.0;
 	jmax=0;
 	for (j=j0;j<j1;j++) {
-	  if (s.z[i+s.nsub*j]>zzmax) {
-	    zzmax=s.z[i+s.nsub*j];
+	  if (s.z[i+(size_t)s.nsub*j]>zzmax) {
+	    zzmax=s.z[i+(size_t)s.nsub*j];
 	    jmax=j;
 	  }
 	}
@@ -669,8 +829,8 @@ int main(int argc,char *argv[])
 	zzmax=0.0;
 	jmax=0;
 	for (j=j0;j<j1;j++) {
-	  if (s.z[i+s.nsub*j]>zzmax) {
-	    zzmax=s.z[i+s.nsub*j];
+	  if (s.z[i+(size_t)s.nsub*j]>zzmax) {
+	    zzmax=s.z[i+(size_t)s.nsub*j];
 	    jmax=j;
 	  }
 	}
@@ -692,10 +852,10 @@ int main(int argc,char *argv[])
       f=s.freq-0.5*s.samp_rate+(double) j*s.samp_rate/(double) s.nchan;
       if (s.mjd[i]>1.0) {
 	if (graves==0)
-	  fprintf(file,"%lf %lf %f %d\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
+	  fprintf(file,"%lf %lf %f %d\n",s.mjd[i],f,s.z[i+(size_t)s.nsub*j],site_id);
 	else
-	  fprintf(file,"%lf %lf %f %d 9999\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
-	printf("%lf %lf %f %d\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
+	  fprintf(file,"%lf %lf %f %d 9999\n",s.mjd[i],f,s.z[i+(size_t)s.nsub*j],site_id);
+	printf("%lf %lf %f %d\n",s.mjd[i],f,s.z[i+(size_t)s.nsub*j],site_id);
       }
       fclose(file);
     }
@@ -711,10 +871,10 @@ int main(int argc,char *argv[])
       f=s.freq-0.5*s.samp_rate+(double) yfit*s.samp_rate/(double) s.nchan;
       if (s.mjd[i]>1.0) {
 	if (graves==0)
-	  fprintf(file,"%lf %lf %f %d\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
+	  fprintf(file,"%lf %lf %f %d\n",s.mjd[i],f,s.z[i+(size_t)s.nsub*j],site_id);
 	else
-	  fprintf(file,"%lf %lf %f %d 9999\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
-	printf("%lf %lf %f %d\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
+	  fprintf(file,"%lf %lf %f %d 9999\n",s.mjd[i],f,s.z[i+(size_t)s.nsub*j],site_id);
+	printf("%lf %lf %f %d\n",s.mjd[i],f,s.z[i+(size_t)s.nsub*j],site_id);
       }
       fclose(file);
     }
@@ -750,7 +910,7 @@ int main(int argc,char *argv[])
 	s2=0.0;
 	sn=0;
 	for (j=j0;j<j1;j++) {
-	  z=s.z[i+s.nsub*j];
+	  z=s.z[i+(size_t)s.nsub*j];
 	  if (z>zzmax) {
 	    zzmax=z;
 	    jmax=j;
@@ -985,11 +1145,8 @@ int main(int argc,char *argv[])
   cpgend();
 
   // Free
-  free(s.z);
-  free(s.zavg);
-  free(s.zstd);
-  free(s.mjd);
-  free(s.length);
+  rfpeak_clear(&peak_cache);
+  free_spectrogram(s);
   if (tf.n>0) {
     free(tf.mjd);
     free(tf.freq);
@@ -1129,10 +1286,11 @@ void time_axis(double *mjd,int n,float xmin,float xmax,float ymin,float ymax)
 
 void usage(void)
 {
+  printf("Environment: STRF_DISK_BACKED=1 enables Linux disk-backed storage; TMPDIR selects scratch disk.\n");
   printf("rfplot: plot RF observations\n\n");
   printf("-p <path>     Input path to file /a/b/c_??????.bin\n");
   printf("-s <start>    Number of starting .bin file [0]\n");
-  printf("-l <length>   Number of subintegrations to plot [3600]\n");
+  printf("-l <length>   Number of subintegrations to plot [all available]\n");
   printf("-b <nbin>     Number of subintegrations to bin [1]\n");
   printf("-z <zmax>     Image scaling upper limit [8.0]\n");
   printf("-f <freq>     Frequency to zoom into (Hz)\n");
@@ -1150,6 +1308,11 @@ void usage(void)
   printf("-g            GRAVES data\n");
   printf("-n            Display satellite names\n");
   printf("-h            This help\n");
+  printf("Interactive: M (Shift+M) toggles multiresolution peak preservation (default ON).\n");
+  printf("             e exports current view to PNG beside observation files.\n");
+  printf("               Choose size in terminal: window, HD, QHD, UHD (default),\n");
+  printf("               ultrawide, publication, square or custom pixels.\n");
+  printf("             h lists all interactive commands.\n");
 
   return;
 }
@@ -1249,7 +1412,7 @@ struct trace fit_trace(struct spectrogram s,struct select sel,int site_id,int gr
       s2=0.0;
       sn=0;
       for (j=j0;j<j1;j++) {
-	z=s.z[i+s.nsub*j];
+	z=s.z[i+(size_t)s.nsub*j];
 	s1+=z;
 	s2+=z*z;
 	sn++;
@@ -1343,7 +1506,7 @@ struct trace fit_gaussian_trace(struct spectrogram s,struct select sel,int site_
       // Loop over points
       for (j=j0,l=0;j<j1;j++,l++) {
 	gd.x[l] = (double) j;
-	gd.y[l] = (double) s.z[i+s.nsub*j];
+	gd.y[l] = (double) s.z[i+(size_t)s.nsub*j];
       }
       gd.n = l;
 
@@ -1488,7 +1651,7 @@ struct trace locate_trace(struct spectrogram s,struct trace t,int site_id,
     s2=0.0;
     sn=0;
     for (j=j0;j<j1;j++) {
-      z=s.z[i+s.nsub*j];
+      z=s.z[i+(size_t)s.nsub*j];
       s1+=z;
       s2+=z*z;
       sn++;
@@ -1556,7 +1719,7 @@ void filter(struct spectrogram s,int site_id,float sigma,int graves)
       // Find average
       for (j=0,s1=s2=0.0;j<s.nchan;j++) {
 	if (mask[j]==1) {
-	  s1+=s.z[i+s.nsub*j];
+	  s1+=s.z[i+(size_t)s.nsub*j];
 	  s2+=1.0;
 	}
       }
@@ -1565,7 +1728,7 @@ void filter(struct spectrogram s,int site_id,float sigma,int graves)
       // Find standard deviation
       for (j=0,s1=s2=0.0;j<s.nchan;j++) {
 	if (mask[j]==1) {
-	  dz=s.z[i+s.nsub*j]-avg;
+	  dz=s.z[i+(size_t)s.nsub*j]-avg;
 	  s1+=dz*dz;
 	  s2+=1.0;
 	}
@@ -1574,7 +1737,7 @@ void filter(struct spectrogram s,int site_id,float sigma,int graves)
 
       // Update mask
       for (j=0,l=0;j<s.nchan;j++) {
-	if (fabs(s.z[i+s.nsub*j]-avg)>sigma*std) {
+	if (fabs(s.z[i+(size_t)s.nsub*j]-avg)>sigma*std) {
 	  mask[j]=0;
 	  l++;
 	}
@@ -1582,7 +1745,7 @@ void filter(struct spectrogram s,int site_id,float sigma,int graves)
     }
     // Reset mask
     for (j=0;j<s.nchan;j++) {
-      if (s.z[i+s.nsub*j]-avg>sigma*std)
+      if (s.z[i+(size_t)s.nsub*j]-avg>sigma*std)
 	mask[j]=1;
       else
 	mask[j]=0;
@@ -1591,13 +1754,13 @@ void filter(struct spectrogram s,int site_id,float sigma,int graves)
     // Find maximum when points are adjacent
     for (j=0;j<s.nchan-1;j++) {
       if (mask[j]==1 && mask[j+1]==1) {
-	if (s.z[i+s.nsub*j]<s.z[i+s.nsub*(j+1)])
+	if (s.z[i+(size_t)s.nsub*j]<s.z[i+(size_t)s.nsub*(j+1)])
 	  mask[j]=0;
       }
     }
     for (j=s.nchan-2;j>=0;j--) {
       if (mask[j]==1 && mask[j-1]==1) {
-	if (s.z[i+s.nsub*j]<s.z[i+s.nsub*(j-1)])
+	if (s.z[i+(size_t)s.nsub*j]<s.z[i+(size_t)s.nsub*(j-1)])
 	  mask[j]=0;
       }
     }
@@ -1608,9 +1771,9 @@ void filter(struct spectrogram s,int site_id,float sigma,int graves)
 	f=s.freq-0.5*s.samp_rate+(double) j*s.samp_rate/(double) s.nchan;
 	if (s.mjd[i]>1.0) {
 	  if (graves==0)
-	    fprintf(file,"%lf %lf %f %d\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
+	    fprintf(file,"%lf %lf %f %d\n",s.mjd[i],f,s.z[i+(size_t)s.nsub*j],site_id);
 	  else
-	    fprintf(file,"%lf %lf %f %d 9999 %d %d\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id,i,j);
+	    fprintf(file,"%lf %lf %f %d 9999 %d %d\n",s.mjd[i],f,s.z[i+(size_t)s.nsub*j],site_id,i,j);
 	}
 	cpgpt1((float) i+0.5,(float) j+0.5,17);
       }
@@ -1655,7 +1818,7 @@ void peakfind(struct spectrogram s,int site_id,int i0,int i1,int j0,int j1)
 
     // Fill array
     for (j=0;j<n;j++)
-      y[j]=s.z[i+s.nsub*(j0+j)];
+      y[j]=s.z[i+(size_t)s.nsub*(j0+j)];
 
     // Convolve
     convolve(y,n,w,m,sy);
@@ -1677,7 +1840,7 @@ void peakfind(struct spectrogram s,int site_id,int i0,int i1,int j0,int j1)
 	x0=(float) (j+j0)+b[j]/(b[j]-b[j+1]);
 	f=s.freq-0.5*s.samp_rate+(double) x0*s.samp_rate/(double) s.nchan;
 	if (s.mjd[i]>1.0)
-	  fprintf(file,"%lf %lf %f %d\n",s.mjd[i],f,s.z[i+s.nsub*j],site_id);
+	  fprintf(file,"%lf %lf %f %d\n",s.mjd[i],f,s.z[i+(size_t)s.nsub*j],site_id);
 	cpgpt1((float) i+0.5,x0+0.5,17);
       }
     }
@@ -1745,7 +1908,7 @@ float fit_gaussian_point(struct spectrogram s,float x,float y,struct select sel,
   // Loop over points
   for (j=j0,l=0;j<j1;j++,l++) {
     gd.x[l] = (double) j;
-    gd.y[l] = (double) s.z[i+s.nsub*j];
+    gd.y[l] = (double) s.z[i+(size_t)s.nsub*j];
   }
   gd.n = l;
 
@@ -1797,7 +1960,7 @@ static double peak_delta_logparab(struct spectrogram s, int i, int jmax)
   // delta = 0.5*(p1 - p3) / (p1 - 2*p2 + p3)
   // clamp delta to [-0.5, +0.5]
   //
-  // s.z is indexed as s.z[i + s.nsub * j], where:
+  // s.z is indexed as s.z[i + (size_t)s.nsub*j], where:
   //   i = subint index (0..s.nsub-1)
   //   j = channel/bin index (0..s.nchan-1)
 
@@ -1810,9 +1973,9 @@ static double peak_delta_logparab(struct spectrogram s, int i, int jmax)
     return 0.0;
 
   // Fetch neighbor magnitudes
-  z1 = (double) s.z[i + s.nsub * (jmax - 1)];
-  z2 = (double) s.z[i + s.nsub * (jmax    )];
-  z3 = (double) s.z[i + s.nsub * (jmax + 1)];
+  z1 = (double) s.z[i + (size_t)s.nsub*(jmax - 1)];
+  z2 = (double) s.z[i + (size_t)s.nsub*(jmax    )];
+  z3 = (double) s.z[i + (size_t)s.nsub*(jmax + 1)];
 
   // log() safety: if any bin is <= 0, interpolation is invalid
   if (!(z1 > 0.0 && z2 > 0.0 && z3 > 0.0))

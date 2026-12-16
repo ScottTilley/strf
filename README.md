@@ -111,3 +111,18 @@ It is also possible to read WAV files. This is compatible with any WAV file, 16 
 For WAV files exported from SatDump and SDR Console the `-P` options will automatically extract the correct parameters from the filename.
 
 The output spectrograms can be viewed and analysed using `rfplot`.
+
+### Spectrogram memory safety
+
+The reader checks allocation sizes, initializes integration lengths and retains a final partial time bin. Truncated records are rejected. Array offsets use size_t in the reader and common analysis paths. No new command or file format is introduced. Disk-backed storage is not yet implemented.
+
+### Experimental disk-backed spectrogram storage (Linux)
+
+Set `STRF_DISK_BACKED=1` before running rfplot, rffind, rfedit or rfpng
+to use a temporary mapped power array instead of heap allocation. Default
+is unchanged (heap). Set `TMPDIR` to a disk-backed directory with free
+space of at least 4 bytes per retained time/frequency cell; avoid tmpfs.
+The scratch file is unlinked immediately and released on exit. Allocation
+failure is reported rather than silently falling back to RAM. The input
+files and scientific values are unchanged. Mapped pages may still occupy
+RAM and loading can be slower; this is not a bounded-memory reader.

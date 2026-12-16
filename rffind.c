@@ -38,7 +38,7 @@ void filter(struct spectrogram s,int site_id,float sigma,char *filename,int grav
       // Find average
       for (j=0,s1=s2=0.0;j<s.nchan;j++) {
 	if (mask[j]==1) {
-	  s1+=s.z[i+s.nsub*j];
+	  s1+=s.z[i+(size_t)s.nsub*j];
 	  s2+=1.0;
 	}
       }
@@ -47,7 +47,7 @@ void filter(struct spectrogram s,int site_id,float sigma,char *filename,int grav
       // Find standard deviation
       for (j=0,s1=s2=0.0;j<s.nchan;j++) {
 	if (mask[j]==1) {
-	  dz=s.z[i+s.nsub*j]-avg;
+	  dz=s.z[i+(size_t)s.nsub*j]-avg;
 	  s1+=dz*dz;
 	  s2+=1.0;
 	}
@@ -56,7 +56,7 @@ void filter(struct spectrogram s,int site_id,float sigma,char *filename,int grav
 
       // Update mask
       for (j=0,l=0;j<s.nchan;j++) {
-	if (fabs(s.z[i+s.nsub*j]-avg)>sigma*std) {
+	if (fabs(s.z[i+(size_t)s.nsub*j]-avg)>sigma*std) {
 	  mask[j]=0;
 	  l++;
 	}
@@ -64,7 +64,7 @@ void filter(struct spectrogram s,int site_id,float sigma,char *filename,int grav
     }
        // Reset mask
     for (j=0;j<s.nchan;j++) {
-      sig[j]=(s.z[i+s.nsub*j]-avg)/std;
+      sig[j]=(s.z[i+(size_t)s.nsub*j]-avg)/std;
       if (sig[j]>sigma) 
 	mask[j]=1;
       else
@@ -74,13 +74,13 @@ void filter(struct spectrogram s,int site_id,float sigma,char *filename,int grav
     // Find maximum when points are adjacent
     for (j=0;j<s.nchan-1;j++) {
       if (mask[j]==1 && mask[j+1]==1) {
-	if (s.z[i+s.nsub*j]<s.z[i+s.nsub*(j+1)])
+	if (s.z[i+(size_t)s.nsub*j]<s.z[i+(size_t)s.nsub*(j+1)])
 	  mask[j]=0;
       }
     }
     for (j=s.nchan-2;j>=0;j--) {
       if (mask[j]==1 && mask[j-1]==1) {
-	if (s.z[i+s.nsub*j]<s.z[i+s.nsub*(j-1)])
+	if (s.z[i+(size_t)s.nsub*j]<s.z[i+(size_t)s.nsub*(j-1)])
 	  mask[j]=0;
       }
     }
@@ -109,6 +109,7 @@ void filter(struct spectrogram s,int site_id,float sigma,char *filename,int grav
 
 void usage(void)
 {
+  printf("Environment: STRF_DISK_BACKED=1 enables Linux disk-backed storage; TMPDIR selects scratch disk.\n");
   printf("rffind: Find signals RF observations\n\n");
   printf("-p <path>    Input path to file /a/b/c_??????.bin\n");
   printf("-s <start>   Number of starting subintegration [0]\n");

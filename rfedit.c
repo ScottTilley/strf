@@ -12,11 +12,12 @@ void dec2sex(double x,char *s,int f,int len);
 
 void usage(void)
 {
+  printf("Environment: STRF_DISK_BACKED=1 enables Linux disk-backed storage; TMPDIR selects scratch disk.\n");
   printf("rfplot: plot RF observations\n\n");
   printf("-p <path>    Path to file prefix /a/b/c_??????.bin\n");
   printf("-O <file>    Output file name [test_000000.bin]\n");
   printf("-s <start>   Number of starting subintegration [0]\n");
-  printf("-l <length>  Number of subintegrations to plot [3600]\n");
+  printf("-l <length>  Number of subintegrations to plot [all available]\n");
   printf("-o <offset>  Frequency offset to apply (Hz) [0.0]\n");
   printf("-b <nbin>    Number of subintegrations to bin [1]\n");
   printf("-f <freq>    Frequency to zoom into (Hz)\n");
@@ -30,7 +31,7 @@ int main(int argc,char *argv[])
 {
   struct spectrogram s;
   char path[128],outfile[128]="test";
-  int arg=0,nsub=3600,nbin=1,isub=0;
+  int arg=0,nsub=-1,nbin=1,isub=0;
   double f0=0.0,df0=0.0,foff=0.0;
 
   // Read arguments
@@ -87,13 +88,13 @@ int main(int argc,char *argv[])
   // Read data
   s=read_spectrogram(path,isub,nsub,f0,df0,nbin,foff);
 
+  if (!s.nsub) return 1;
+
   // Write data
   write_spectrogram(s,outfile);
 
   // Free
-  //  free(s.z);
-  //  free(s.mjd);
-  //  free(s.length);
+  free_spectrogram(s);
 
   return 0;
 }

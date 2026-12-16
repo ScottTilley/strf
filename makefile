@@ -78,3 +78,7 @@ uninstall:
 	$(RM) $(DESTDIR)$(bindir)/rfplot
 	$(RM) $(DESTDIR)$(bindir)/rffft
 	$(RM) $(DESTDIR)$(bindir)/tleupdate
+
+rfplot.o: rfpeak.h
+
+rfio.o rfplot.o rfpng.o rfedit.o rffind.o zscale.o: rfio.h
