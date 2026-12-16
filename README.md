@@ -18,6 +18,16 @@ Changes relative to the upstream STRF repository currently include:
 * **Optional sub-bin peak interpolation in `rfplot`** — `rfplot` can optionally refine the detected FFT peak using a three-point log-parabolic interpolation around the integer peak bin. This reduces FFT-bin quantization in exported Doppler tracks without changing the FFT, integration time, detection logic, or `rffft`.
 * **Legacy and refined Doppler output remain distinct** — the `P` runtime toggle switches between the original integer-bin frequency mapping and the parabolic fractional-bin mapping. Legacy output remains `out.dat`, while the refined parabolic result is written to `out_p.dat`.
 
+* **PSK carrier recovery in `rffft`** — the existing `-2` (BPSK) and `-4` (QPSK) processing modes now interpolate the complex input samples before applying the corresponding power operation. This avoids the frequency wrapping introduced when multiplication expands the spectrum beyond the original Nyquist interval. The resulting frequency axis remains compensated to the original RF frequency scale.
+* **Peak-preserving waterfall display in `rfplot`** — when an observation contains more spectral or time bins than can be displayed, the strongest value within each display region is retained. Narrow carriers and short-duration emissions are consequently less likely to disappear when viewing large observations. Press `M` (Shift+M) to switch between peak-preserving and legacy rendering; peak preservation is enabled by default. This changes the display, not the underlying measurements.
+* **Multiresolution waterfall rendering** — a hierarchical peak cache accelerates peak-preserving rendering when changing the displayed region. The cache retains maxima rather than averaging them, allowing narrow features to remain visible at coarse display scales.
+* **Spectrogram memory management** — allocation sizes and array offsets are checked, integration lengths are initialized, partial final time bins are retained, and truncated records are rejected. These changes improve robustness when reading large or incomplete observations without introducing a new observation file format.
+* **Optional disk-backed spectrogram storage (Linux)** — setting `STRF_DISK_BACKED=1` enables temporary memory-mapped storage for the spectrogram power array in `rfplot`, `rffind`, `rfedit` and `rfpng`. `TMPDIR` selects the scratch directory. Normal heap allocation remains the default; disk-backed operation is experimental, can be slower, and does not guarantee bounded RAM usage.
+* **PNG export from `rfplot`** — pressing `e` exports the current plot beside the observation files, with selectable window, HD, QHD, UHD (default), ultrawide, publication, square and custom size presets. The export uses the current view and display settings, with clearer, heavier lettering. Actual output dimensions depend on the PGPLOT driver.
+* **Observation-based PNG filenames** — exported images are named using the observation prefix, UTC time range and centre frequency, with a suffix to avoid overwriting an existing image. Invalid timestamps are excluded from filename generation.
+* **Automatic observation length** — omitting `-l` in `rfplot` loads the available observation from the starting numbered file rather than imposing the former 3,600-subintegration default. The reader determines the available length before allocation. Explicit `-l` limits and `-s` starting-file selection remain available. Automatic loading stops at the first missing numbered file.
+* **Updated operating help** — command-line help and interactive help describe the new options and controls. Use `rfplot -h` for command-line options and `h` within the plot for interactive commands.
+
 Unless noted above, the underlying STRF workflow and behaviour remain based on the upstream project.
 
 Install
@@ -26,7 +36,7 @@ Install
 * For Ubuntu systems or similar.
   * Install dependencies: `sudo apt install git make gcc pgplot5 gfortran libpng-dev libx11-dev libgsl-dev libfftw3-dev libsox-dev dos2unix`
     * On recent systems (starting with Debian 13 Trixie and Ubuntu 24.10 Oracular), you'll need to install `sudo apt install pgplot5-dev`
-  * Clone repository: `git clone https://github.com/cbassa/strf.git`
+  * Clone repository: `git clone https://github.com/ScottTilley/strf.git`
   * Compile: `cd strf; make`
   * Install (in `/usr/local`): `sudo make install`
   * To build and run the unit tests, also install the cmocka dependencies: `sudo apt install libcmocka-dev libcmocka0` and then run `make tests`
@@ -112,17 +122,3 @@ For WAV files exported from SatDump and SDR Console the `-P` options will automa
 
 The output spectrograms can be viewed and analysed using `rfplot`.
 
-### Spectrogram memory safety
-
-The reader checks allocation sizes, initializes integration lengths and retains a final partial time bin. Truncated records are rejected. Array offsets use size_t in the reader and common analysis paths. No new command or file format is introduced. Disk-backed storage is not yet implemented.
-
-### Experimental disk-backed spectrogram storage (Linux)
-
-Set `STRF_DISK_BACKED=1` before running rfplot, rffind, rfedit or rfpng
-to use a temporary mapped power array instead of heap allocation. Default
-is unchanged (heap). Set `TMPDIR` to a disk-backed directory with free
-space of at least 4 bytes per retained time/frequency cell; avoid tmpfs.
-The scratch file is unlinked immediately and released on exit. Allocation
-failure is reported rather than silently falling back to RAM. The input
-files and scientific values are unchanged. Mapped pages may still occupy
-RAM and loading can be slower; this is not a bounded-memory reader.
